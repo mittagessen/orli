@@ -191,6 +191,79 @@ def curve_vector_to_polyline(curves: torch.Tensor,
     return local_params_to_polyline(curves, num_points=num_points)
 
 
+def add_curve_noise(curves: torch.Tensor,
+                    image_size: tuple[int, int],
+                    *,
+                    num_points: int = DEFAULT_NUM_BASELINE_POINTS,
+                    mask: torch.Tensor | None = None,
+                    normal_px: float = 0.0,
+                    tangent_px: float = 0.0,
+                    curvature_px: float = 0.0) -> torch.Tensor:
+    """
+    Perturbs local-frame curves with smooth noise measured in image pixels.
+
+    The perturbation is applied to decoded baseline points and encoded again,
+    keeping the noise distribution independent of page aspect ratio and curve
+    parameterization. Entries outside ``mask`` are returned unchanged.
+    """
+    if max(normal_px, tangent_px, curvature_px) <= 0.0 or num_points < 2:
+        return curves
+
+    original_dtype = curves.dtype
+    points = curve_vector_to_polyline(curves.float(),
+                                      num_points=num_points).clamp(0.0, 1.0)
+    scale = torch.tensor([float(image_size[0]), float(image_size[1])],
+                         dtype=torch.float32,
+                         device=curves.device)
+    scale_shape = [1] * (points.ndim - 1) + [2]
+    points_px = points * scale.view(*scale_shape)
+
+    first = points_px[..., 1:2, :] - points_px[..., 0:1, :]
+    middle = points_px[..., 2:, :] - points_px[..., :-2, :]
+    last = points_px[..., -1:, :] - points_px[..., -2:-1, :]
+    tangents = torch.cat([first, middle, last], dim=-2)
+    tangent_norm = torch.linalg.vector_norm(tangents,
+                                            dim=-1,
+                                            keepdim=True).clamp_min(1e-6)
+    tangents = tangents / tangent_norm
+    normals = torch.stack([-tangents[..., 1], tangents[..., 0]], dim=-1)
+
+    line_shape = curves.shape[:-1]
+    if mask is None:
+        apply_mask = torch.ones(line_shape, dtype=torch.bool, device=curves.device)
+    else:
+        apply_mask = mask.to(device=curves.device, dtype=torch.bool)
+    noise_shape = (*line_shape, 1, 1)
+    normal_shift = torch.randn(noise_shape,
+                               dtype=torch.float32,
+                               device=curves.device) * float(normal_px)
+    tangent_shift = torch.randn(noise_shape,
+                                dtype=torch.float32,
+                                device=curves.device) * float(tangent_px)
+
+    if curvature_px:
+        s = torch.linspace(-1.0,
+                           1.0,
+                           num_points,
+                           dtype=torch.float32,
+                           device=curves.device)
+        curvature_basis = (1.0 - s.square()).view(*([1] * len(line_shape)),
+                                                   num_points,
+                                                   1)
+        normal_shift = normal_shift + (torch.randn(noise_shape,
+                                                    dtype=torch.float32,
+                                                    device=curves.device) *
+                                               float(curvature_px) *
+                                               curvature_basis)
+
+    perturbation = tangents * tangent_shift + normals * normal_shift
+    perturbation = perturbation * apply_mask.view(*line_shape, 1, 1)
+    noisy_points = ((points_px + perturbation) /
+                    scale.view(*scale_shape)).clamp(0.0, 1.0)
+    noisy_curves = polyline_to_curve_vector(noisy_points).to(dtype=original_dtype)
+    return torch.where(apply_mask.unsqueeze(-1), noisy_curves, curves)
+
+
 def prepare_baseline_anchors(anchors: torch.Tensor,
                              num_points: int = DEFAULT_NUM_BASELINE_POINTS) -> torch.Tensor:
     """
