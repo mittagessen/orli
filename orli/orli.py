@@ -23,7 +23,6 @@ import torch.nn.functional as F
 from torch import nn
 from lightning.fabric import Fabric
 from typing import Optional, Union
-from collections.abc import Generator
 
 from orli.configs import OrliSegmentationInferenceConfig, MODEL_VARIANTS
 from orli.fusion import baseline_decoder, OrliHybridNeck, CurveRegressionHead
@@ -280,6 +279,7 @@ class OrliModel(nn.Module, SegmentationBaseModel):
 
         self.nn = self._fabric._precision.convert_module(self.nn)
         self.nn = self._fabric.to_device(self.nn)
+        self.nn['regressor'].float()
 
         self.m_dtype = next(self.parameters()).dtype
 
@@ -357,7 +357,7 @@ class OrliModel(nn.Module, SegmentationBaseModel):
                             lines=lines)
 
     @torch.inference_mode()
-    def predict_curves(self, encoder_input: torch.FloatTensor) -> Generator[torch.Tensor, None, None]:
+    def predict_curves(self, encoder_input: torch.FloatTensor) -> torch.Tensor:
         """
         Predicts local-frame baseline vectors and line classes.
 
@@ -413,9 +413,11 @@ class OrliModel(nn.Module, SegmentationBaseModel):
             curr_input_pos = self._input_pos[:, curr_pos]
             curr_masks = self._masks[:, curr_pos, None, :]
 
-            input_tok = F.one_hot(tokens.squeeze(-1), num_classes=4).to(device=encoder_hidden_states.device)
+            decoder_dtype = next(self.nn['decoder'].parameters()).dtype
+            input_tok = F.one_hot(tokens.squeeze(-1), num_classes=4).to(device=encoder_hidden_states.device,
+                                                                        dtype=decoder_dtype)
             logits = self.forward(tokens=torch.cat([input_tok.unsqueeze(1),
-                                                    curves.unsqueeze(1)], dim=-1),
+                                                    curves.to(dtype=decoder_dtype).unsqueeze(1)], dim=-1),
                                   refiner_encoder_hidden_states=encoder_hidden_states,
                                   mask=curr_masks,
                                   input_pos=curr_input_pos)

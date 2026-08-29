@@ -68,6 +68,10 @@ class OrliSegmentationTrainingConfig(TrainingConfig):
         self.anchors = anchors
         self.model_variant = kwargs.pop('model_variant', _DEFAULT_MODEL_VARIANT)
         self.baseline_num_points = kwargs.pop('baseline_num_points', None) or DEFAULT_NUM_BASELINE_POINTS
+        self.curve_prompt_noise_prob = float(kwargs.pop('curve_prompt_noise_prob', 0.0))
+        self.curve_prompt_noise_normal_px = float(kwargs.pop('curve_prompt_noise_normal_px', 1.0))
+        self.curve_prompt_noise_tangent_px = float(kwargs.pop('curve_prompt_noise_tangent_px', 1.0))
+        self.curve_prompt_noise_curvature_px = float(kwargs.pop('curve_prompt_noise_curvature_px', 0.5))
         if self.model_variant not in MODEL_VARIANTS:
             choices = ', '.join(MODEL_VARIANTS)
             raise ValueError(f'Unknown model_variant {self.model_variant!r}. Choices: {choices}')
@@ -82,6 +86,9 @@ class OrliSegmentationTrainingConfig(TrainingConfig):
         kwargs.setdefault('cos_min_lr', 1e-5)
         kwargs.setdefault('warmup', 2000)
         kwargs.setdefault('accumulate_grad_batches', 8)
+
+        if not 0.0 <= self.curve_prompt_noise_prob <= 1.0:
+            raise ValueError('curve_prompt_noise_prob must be between 0 and 1.')
 
         super().__init__(**kwargs)
 

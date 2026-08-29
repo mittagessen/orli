@@ -619,13 +619,10 @@ class OrliHybridNeck(nn.Module):
 
 def inverse_sigmoid(x: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
     """
-    Inverse sigmoid (logit) function with clamping for numerical stability.
+    Inverse sigmoid (logit) computed with precision-independent FP32 semantics.
     """
-    # bf16/fp16 round (1 - 1e-5) back to 1.0, so the upper clamp would no-op
-    # and we'd hit log(1/0) = inf. Widen eps to be at least the dtype's eps.
-    eps = max(eps, torch.finfo(x.dtype).eps)
-    x = x.clamp(min=eps, max=1 - eps)
-    return torch.log(x / (1 - x))
+    x = x.float().clamp(min=float(eps), max=1.0 - float(eps))
+    return torch.logit(x)
 
 
 class CurveRegressionHead(nn.Module):
@@ -634,11 +631,7 @@ class CurveRegressionHead(nn.Module):
 
     Uses sigmoid/inverse-sigmoid refinement: offsets are predicted in logit
     space and combined with the previous iteration's baseline vector via inverse
-    sigmoid, addition, and sigmoid. This ensures outputs stay in [0,1] and
-    provides better gradient flow near boundaries. Each refinement step
-    conditions its offset prediction on the decoder state, the anchor-derived
-    initialization, the current baseline state, and optionally local encoder
-    samples around the predicted line.
+    sigmoid, addition, and sigmoid.
     """
 
     def __init__(self,
@@ -733,7 +726,6 @@ class CurveRegressionHead(nn.Module):
                                     mode='bilinear',
                                     padding_mode='border',
                                     align_corners=True)
-            sampled = sampled.to(dtype=encoder_hidden_states.dtype)
             sampled = sampled.squeeze(-1).transpose(1, 2)
             sampled = sampled.reshape(batch_size, seq_len, num_points, channels)
             point_pos = self.local_point_embeddings[:num_points].to(dtype=sampled.dtype,
@@ -791,41 +783,44 @@ class CurveRegressionHead(nn.Module):
             The first-step anchor logits are returned under `anchors` with shape
             ``[b, s, num_anchors]``.
         """
-        h0 = self.norms[0](xs[0])
-        anchor_logits = self.anchor_proj(h0)
-        anchors = self.curve_anchors.to(dtype=anchor_logits.dtype, device=anchor_logits.device)
-        if target_anchor_idx is not None:
-            anchor_idx = target_anchor_idx.clamp(min=0, max=self.num_anchors - 1)
-            init_curves = anchors[anchor_idx]
-        else:
-            anchor_idx = anchor_logits.argmax(-1)
-            init_curves = anchors[anchor_idx]
-        anchor_cond = torch.zeros_like(h0)
+        device_type = xs[0].device.type
+        with torch.autocast(device_type=device_type, enabled=False):
+            xs = [x.float() for x in xs]
+            h0 = self.norms[0](xs[0])
+            anchor_logits = self.anchor_proj(h0)
+            anchors = self.curve_anchors.float().to(device=anchor_logits.device)
+            if target_anchor_idx is not None:
+                anchor_idx = target_anchor_idx.clamp(min=0, max=self.num_anchors - 1)
+                init_curves = anchors[anchor_idx]
+            else:
+                anchor_idx = anchor_logits.argmax(-1)
+                init_curves = anchors[anchor_idx]
+            anchor_cond = torch.zeros_like(h0)
 
-        _curves: list[torch.Tensor] = [init_curves]
-        _logits: list[torch.Tensor] = []
-        for norm, cls_proj, reg_input_proj, reg_proj, layer in zip(self.norms,
-                                                                   self.cls_projs,
-                                                                   self.reg_input_projs,
-                                                                   self.reg_projs,
-                                                                   xs):
-            curves = _curves[-1]
-            layer = norm(layer)
-            curve_state = inverse_sigmoid(curves)
-            reg_input = torch.cat([layer,
-                                   anchor_cond,
-                                   self.curve_state_proj(curve_state)],
-                                  dim=-1)
-            offsets = reg_proj(reg_input_proj(reg_input))
-            _curves.append(torch.sigmoid(inverse_sigmoid(curves) + offsets))
-            _logits.append(cls_proj(layer))
+            _curves: list[torch.Tensor] = [init_curves]
+            _logits: list[torch.Tensor] = []
+            for norm, cls_proj, reg_input_proj, reg_proj, layer in zip(self.norms,
+                                                                       self.cls_projs,
+                                                                       self.reg_input_projs,
+                                                                       self.reg_projs,
+                                                                       xs):
+                curves = _curves[-1]
+                layer = norm(layer)
+                curve_state = inverse_sigmoid(curves)
+                reg_input = torch.cat([layer,
+                                       anchor_cond,
+                                       self.curve_state_proj(curve_state)],
+                                      dim=-1)
+                offsets = reg_proj(reg_input_proj(reg_input))
+                _curves.append(torch.sigmoid(inverse_sigmoid(curves) + offsets.float()))
+                _logits.append(cls_proj(layer))
 
-        refined_curves = self._refine_from_local_features(self.norms[-1](xs[-1]),
-                                                          _curves[-1],
-                                                          encoder_hidden_states,
-                                                          encoder_sizes)
-        _curves.append(refined_curves)
+            refined_curves = self._refine_from_local_features(self.norms[-1](xs[-1]),
+                                                              _curves[-1],
+                                                              encoder_hidden_states,
+                                                              encoder_sizes)
+            _curves.append(refined_curves)
 
-        return {'curves': torch.stack(_curves[1:]),
-                'tokens': torch.stack(_logits),
-                'anchors': anchor_logits}
+            return {'curves': torch.stack(_curves[1:]),
+                    'tokens': torch.stack(_logits),
+                    'anchors': anchor_logits}

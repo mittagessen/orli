@@ -39,6 +39,7 @@ from orli.configs import (OrliSegmentationTrainingConfig,
                           OrliSegmentationTestConfig)
 from orli.metrics import evaluate_page, aggregate_metrics
 from orli.modules.baseline import (DEFAULT_NUM_BASELINE_POINTS,
+                                   add_curve_noise,
                                    curve_vector_to_polyline)
 
 logger = logging.getLogger(__name__)
@@ -53,12 +54,13 @@ if TYPE_CHECKING:
 def _nearest_anchor_idx_by_geometry(curves: torch.Tensor,
                                     anchor_table: torch.Tensor,
                                     num_points: int) -> torch.Tensor:
-    curve_points = curve_vector_to_polyline(curves,
-                                            num_points=num_points).flatten(1)
-    anchor_points = curve_vector_to_polyline(anchor_table,
-                                             num_points=num_points).flatten(1)
-    dists = torch.cdist(curve_points, anchor_points, p=1)
-    return dists.argmin(dim=-1)
+    with torch.autocast(device_type=curves.device.type, enabled=False):
+        curve_points = curve_vector_to_polyline(curves.float(),
+                                                num_points=num_points).flatten(1)
+        anchor_points = curve_vector_to_polyline(anchor_table.float(),
+                                                 num_points=num_points).flatten(1)
+        dists = torch.cdist(curve_points, anchor_points, p=1)
+        return dists.argmin(dim=-1)
 
 
 def _focal_loss_from_indices(logits: torch.Tensor,
@@ -92,10 +94,15 @@ def _focal_ce_loss_from_indices(logits: torch.Tensor,
 @torch.compile()
 def model_step(model,
                curve_criterion,
-               batch):
+               batch,
+               *,
+               noise_probability: float = 0.0,
+               noise_normal_px: float = 1.0,
+               noise_tangent_px: float = 1.0,
+               noise_curvature_px: float = 0.5):
 
     tokens = batch['tokens'].clone()
-    curves = batch['curves'].clone()
+    curves = batch['curves'].clone().float()
     polylines = batch['polylines']
     ignore_idxs_tokens = torch.full((tokens.shape[0], 1, tokens.shape[2]),
                                     -1,
@@ -135,6 +142,18 @@ def model_step(model,
     target_anchor_idx = full_anchor_idx
 
     tokens.masked_fill_(tokens == -1.0, 0)
+    if model.training and noise_probability > 0.0:
+        line_prompt_mask = ((tokens[..., 3] == 1) &
+                            (curves[..., 0] != -1) &
+                            (torch.rand(tokens.shape[:2], device=tokens.device) <
+                             float(noise_probability)))
+        curves = add_curve_noise(curves,
+                                 (batch['image'].shape[-1], batch['image'].shape[-2]),
+                                 num_points=baseline_num_points,
+                                 mask=line_prompt_mask,
+                                 normal_px=noise_normal_px,
+                                 tangent_px=noise_tangent_px,
+                                 curvature_px=noise_curvature_px)
     curves.masked_fill_(curves == -1.0, 0)
 
     logits = model(tokens=torch.cat([tokens, curves], dim=-1),
@@ -180,7 +199,6 @@ def model_step(model,
                                            batch_anchor_targets,
                                            regressor.num_anchors,
                                            num_anchor_targets)
-
     curve_losses = curve_losses / num_iters
     losses = cls_loss + curve_losses + anchor_loss
     return (losses, cls_loss, curve_losses, final_curve_loss, anchor_loss)
@@ -322,10 +340,21 @@ class OrliSegmentationModel(L.LightningModule):
     def forward(self, x):
         return self.model(pixel_values=x)
 
+    def on_fit_start(self):
+        # True-half precision plugins may convert every submodule before this
+        # hook. The regression/refinement head is deliberately always FP32.
+        self.net.nn['regressor'].float()
+
     def training_step(self, batch, batch_idx):
-        loss, cls_loss, curve_loss, final_curve_loss, anchor_loss = model_step(self.net,
-                                                                               self.curve_criterion,
-                                                                               batch)
+        config = self.hparams.config
+        loss, cls_loss, curve_loss, final_curve_loss, anchor_loss = model_step(
+            self.net,
+            self.curve_criterion,
+            batch,
+            noise_probability=getattr(config, 'curve_prompt_noise_prob', 0.0),
+            noise_normal_px=getattr(config, 'curve_prompt_noise_normal_px', 1.0),
+            noise_tangent_px=getattr(config, 'curve_prompt_noise_tangent_px', 1.0),
+            noise_curvature_px=getattr(config, 'curve_prompt_noise_curvature_px', 0.5))
         self.log('train_loss',
                  loss,
                  batch_size=batch['tokens'].shape[0],
@@ -369,8 +398,8 @@ class OrliSegmentationModel(L.LightningModule):
         num_anchor_targets = (batch['tokens'][..., 1:, 3] == 1).sum().clamp_min(1)
 
         loss, cls_loss, curve_loss, final_curve_loss, anchor_loss = model_step(self.net,
-                                                                                self.curve_criterion,
-                                                                                batch)
+                                                                               self.curve_criterion,
+                                                                               batch)
         self.val_cls_mean.update(cls_loss.detach(),
                                  weight=num_token_targets.to(device=cls_loss.device, dtype=cls_loss.dtype))
         self.val_curve_mean.update(curve_loss.detach(),

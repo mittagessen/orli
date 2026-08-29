@@ -128,6 +128,14 @@ logging.getLogger("lightning.fabric.utilities.seed").setLevel(logging.ERROR)
 @click.option('--model-variant',
               type=click.Choice(['pico', 'tiny', 'small']),
               help='Model size preset to train.')
+@click.option('--curve-prompt-noise-prob', type=click.FloatRange(0.0, 1.0),
+              help='Probability of applying pixel-space noise to each teacher-forced curve prompt.')
+@click.option('--curve-prompt-noise-normal-px', type=click.FloatRange(0.0),
+              help='Standard deviation of prompt noise normal to a baseline, in pixels.')
+@click.option('--curve-prompt-noise-tangent-px', type=click.FloatRange(0.0),
+              help='Standard deviation of prompt noise tangent to a baseline, in pixels.')
+@click.option('--curve-prompt-noise-curvature-px', type=click.FloatRange(0.0),
+              help='Standard deviation of smooth prompt curvature noise, in pixels.')
 @click.option('--augment/--no-augment', help='Enable image augmentation')
 @click.option('--logger',
               'pl_logger',
